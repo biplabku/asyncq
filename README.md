@@ -202,6 +202,35 @@ let stats = queue.stats("emails").await?;
 println!("pending={} running={} dead={}", stats.pending, stats.running, stats.dead);
 ```
 
+## Tested under faults
+
+asyncq is tested with [queue-chaos](https://github.com/biplabku/queue-chaos), a fault-injection harness that runs a
+steady stream of jobs while it kills workers, pauses them past their lease, restarts the broker, and cuts the network
+between workers and the broker. A checker then reads the event log and counts jobs that were lost or that ran on
+two workers at the same time.
+
+The harness found five bugs in earlier versions, all fixed:
+
+- **0.2.0:** workers didn't heartbeat, so long jobs were reaped and re-run while still running; the Redis reaper
+  wasn't exclusive, so two workers could run the same job; reaped jobs never reached the dead-letter queue; a
+  stale worker that resumed could ack or nack a job someone else had already re-claimed.
+- **0.2.1:** Redis state transitions (claim, reap, ack/nack, delayed promotion) ran as several commands, so a worker
+  killed in between could strand a job. Each transition is now a single Lua script.
+
+Results (full tables, settings and raw data in
+[FINDINGS.md](https://github.com/biplabku/queue-chaos/blob/main/FINDINGS.md)):
+
+| Test | Version | Lost | Ran concurrently |
+|---|---|---|---|
+| Worker killed every 0.2 s, 24,000 jobs, Redis | 0.2.0 | 22 | 0 |
+| Worker killed every 0.2 s, 24,000 jobs, Redis | 0.2.1 | 0 | 0 |
+| Network partitions of 5 s and 15 s, Redis and Postgres | 0.2.1 | 0 | 0 |
+| Kill, pause and broker restart, Redis and Postgres | 0.2.0 | 0 | 0 |
+| Kill, pause and broker restart, Redis | 0.1.9 (control) | 0 | up to 1.1% of jobs |
+
+asyncq is at-least-once: a job can run again if its worker dies after finishing it but before the ack, or if a
+paused worker comes back after its lease expired. Make handlers idempotent.
+
 ## Architecture
 
 `asyncq` itself defines the job model (`Job`, `Perform`, `Worker`, `Queue<B>`)
@@ -353,6 +382,24 @@ asyncq = { version = "0.2", default-features = false }
 - [ ] **Job chains** — `JobA.then(JobB).then(JobC)`
 
 ## Changelog
+
+### 0.2.1
+- Redis: every job state transition (claim, reap, ack/nack, delayed promotion) is now one atomic Lua script. A
+  worker killed mid-transition could strand a job; under a kill every 0.2 s, 0.2.0 lost 22 of 24,000 jobs, 0.2.1 lost 0
+- Claim polls instead of `BRPOP`
+
+### 0.2.0
+- Workers heartbeat while a job runs, so long jobs are no longer reaped and re-run mid-flight
+- Redis reaper is exclusive; two workers can no longer run the same job
+- Reaped jobs that run out of attempts go to the dead-letter queue (Redis also no longer decrements the attempt)
+- Add `Backend::ack_claim` / `nack_claim`, fenced by attempt, so a stale worker can't ack or nack a re-claimed job.
+  Default impls keep third-party backends compiling
+
+### 0.1.7 – 0.1.9
+- Fix completed job count in the Redis backend
+- Fix `pg_type` race when `migrate()` runs concurrently (Postgres)
+- Add `asyncq-postgres` examples (basic and transactional outbox)
+- Fix docs.rs links on sub-crates, add LICENSE
 
 ### 0.1.6
 - Add `asyncq-actix` — actix-web admin API with the same endpoints as `asyncq-axum`
