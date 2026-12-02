@@ -383,6 +383,9 @@ asyncq = { version = "0.2", default-features = false }
 
 ## Changelog
 
+### 0.2.2
+- Docs only: fault-injection results in the README
+
 ### 0.2.1
 - Redis: every job state transition (claim, reap, ack/nack, delayed promotion) is now one atomic Lua script. A
   worker killed mid-transition could strand a job; under a kill every 0.2 s, 0.2.0 lost 22 of 24,000 jobs, 0.2.1 lost 0

@@ -11,6 +11,12 @@ versioned and released together. There are no git tags in this repository yet,
 so entries below are reconstructed from commit history rather than linked to
 tagged ranges.
 
+## [0.2.2] - 2026-12-02
+
+### Documentation
+- README: "Tested under faults" section with queue-chaos results, and changelog entries for 0.1.7–0.2.1.
+  No code changes.
+
 ## [0.2.1] - 2026-11-26
 
 ### Fixed
