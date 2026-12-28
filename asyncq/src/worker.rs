@@ -1,6 +1,10 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
+
+use futures::FutureExt;
 
 use crate::{
     backend::Backend,
@@ -13,6 +17,8 @@ use crate::{
 const DEFAULT_CONCURRENCY: usize = 10;
 const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_STUCK_TIMEOUT: Duration = Duration::from_secs(120);
+/// Shortest wait for a free slot, so a zero poll timeout doesn't spin.
+const MIN_SLOT_WAIT: Duration = Duration::from_millis(50);
 
 /// Processes jobs from one or more queues.
 ///
@@ -126,41 +132,101 @@ impl<B: Backend> Worker<B> {
 
     /// Run the worker until the process exits.
     pub async fn run(self) -> ! {
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(self.concurrency));
+        self.run_graceful(std::future::pending::<()>()).await;
+        unreachable!("the shutdown signal never fires")
+    }
+
+    /// Run the worker until `shutdown` completes, then stop claiming, wait for
+    /// the jobs already running to finish, and return.
+    ///
+    /// There is no limit on the wait. Wrap the call in `tokio::time::timeout`
+    /// if you need one; jobs cut off when the process exits are recovered by
+    /// another worker after its stuck timeout.
+    ///
+    /// ```rust,no_run
+    /// # use asyncq::{Worker, Queue, backends::InMemoryBackend};
+    /// # async fn _run() {
+    /// # let worker = Worker::new(Queue::new(InMemoryBackend::new()));
+    /// worker
+    ///     .run_graceful(async {
+    ///         tokio::signal::ctrl_c().await.ok();
+    ///     })
+    ///     .await;
+    /// # }
+    /// ```
+    pub async fn run_graceful(self, shutdown: impl Future<Output = ()>) {
+        let slots = u32::try_from(self.concurrency).unwrap_or(u32::MAX);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(slots as usize));
         let state = Arc::clone(&self.queue.state);
         let backend = Arc::clone(&self.queue.backend);
         let handlers = Arc::new(self.handlers);
-        let queues: Vec<String> = self.queues.clone();
+        let queue_refs: Vec<&str> = self.queues.iter().map(String::as_str).collect();
         let stuck_timeout = self.stuck_timeout;
         let poll_timeout = self.poll_timeout;
 
-        loop {
-            // Recover stuck jobs each cycle
+        tokio::pin!(shutdown);
+        let mut stopping = false;
+
+        while !stopping {
+            // Recover stuck jobs each cycle, also while every slot is busy.
             if let Err(e) = backend.reap_stuck(stuck_timeout).await {
                 tracing::warn!(error = %e, "failed to reap stuck jobs");
             }
 
-            let queue_refs: Vec<&str> = queues.iter().map(String::as_str).collect();
+            // Take a slot before claiming. A job claimed without one would sit
+            // here with no heartbeat until it is reaped and run elsewhere.
+            let slot = tokio::time::timeout(
+                poll_timeout.max(MIN_SLOT_WAIT),
+                Arc::clone(&semaphore).acquire_owned(),
+            );
+            let permit = tokio::select! {
+                biased;
+                _ = &mut shutdown => break,
+                slot = slot => match slot {
+                    Ok(permit) => permit.expect("semaphore closed"),
+                    Err(_) => continue, // still full
+                },
+            };
 
-            match backend.claim(&queue_refs, poll_timeout).await {
+            // Never drop a claim halfway: the backend may already have handed
+            // the job over. On shutdown let it finish and run what it returns.
+            let claimed = {
+                let claim = backend.claim(&queue_refs, poll_timeout);
+                tokio::pin!(claim);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown, if !stopping => stopping = true,
+                        claimed = &mut claim => break claimed,
+                    }
+                }
+            };
+
+            match claimed {
                 Ok(Some(record)) => {
-                    let permit = semaphore.clone().acquire_owned().await.expect("semaphore closed");
-                    let backend2 = Arc::clone(&backend);
-                    let handlers2 = Arc::clone(&handlers);
-                    let state2 = Arc::clone(&state);
-
+                    let backend = Arc::clone(&backend);
+                    let handlers = Arc::clone(&handlers);
+                    let state = Arc::clone(&state);
                     tokio::spawn(async move {
                         let _permit = permit;
-                        run_job(record, handlers2, state2, backend2, heartbeat_every(stuck_timeout)).await;
+                        run_job(record, handlers, state, backend, heartbeat_every(stuck_timeout)).await;
                     });
                 }
                 Ok(None) => {} // poll timeout — loop again
                 Err(e) => {
                     tracing::error!(error = %e, "backend claim failed");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if !stopping {
+                        tokio::select! {
+                            _ = &mut shutdown => stopping = true,
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        }
+                    }
                 }
             }
         }
+
+        // Every slot is free again once the running jobs are done.
+        let _ = semaphore.acquire_many(slots).await;
     }
 
     /// Run one full cycle: recover stuck jobs, claim and process all currently
@@ -249,7 +315,7 @@ async fn run_job<B: Backend>(
     // Keep the claim alive while the job runs. Without this, any job that runs
     // longer than `stuck_timeout` is reaped and executed again concurrently.
     let hb_backend = Arc::clone(&backend);
-    let heartbeat = tokio::spawn(async move {
+    let heartbeat = AbortOnDrop(tokio::spawn(async move {
         let mut tick = tokio::time::interval(heartbeat_interval);
         tick.tick().await; // first tick fires immediately; claim just set the timestamp
         loop {
@@ -258,10 +324,14 @@ async fn run_job<B: Backend>(
                 tracing::warn!(%job_id, error = %e, "failed to send job heartbeat");
             }
         }
-    });
+    }));
 
-    let result = handler(record, ctx).await;
-    heartbeat.abort();
+    // A panic counts as a failed attempt, like an error returned by the job.
+    let result = AssertUnwindSafe(handler(record, ctx))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|panic| Err(JobError::Retry(panic_message(panic.as_ref()))));
+    drop(heartbeat);
 
     match result {
         Ok(()) => {
@@ -301,6 +371,27 @@ async fn run_job<B: Backend>(
                 }
             }
         }
+    }
+}
+
+/// Stops the heartbeat however the job ends. A heartbeat that outlives its job
+/// keeps the claim fresh, and the job is never recovered.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    let msg = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+    match msg {
+        Some(msg) => format!("job panicked: {msg}"),
+        None => "job panicked".to_owned(),
     }
 }
 
