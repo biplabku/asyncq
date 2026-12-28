@@ -25,6 +25,9 @@ tagged ranges.
 - A worker claimed its next job before it had a free slot. The waiting job had
   no heartbeat, so after `stuck_timeout` another worker could run it as well.
   Workers now take a slot first, and keep recovering stuck jobs while full.
+- Redis: `stats(queue).running` counted the running jobs of every queue, so the
+  admin API and the `asyncq_jobs_running` gauge were too high with more than
+  one queue. It now counts only that queue's jobs.
 
 ### Added
 - `Worker::run_graceful(shutdown)`: stop claiming, let running jobs finish,

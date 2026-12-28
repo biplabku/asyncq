@@ -403,6 +403,7 @@ asyncq = { version = "0.2", default-features = false }
 - A job that panics is retried or dead-lettered; before, it stayed "running" until the worker process exited
 - `timeout_secs` is enforced; before, it was accepted and ignored
 - Workers claim a job only when they have a free slot, so a busy worker no longer holds jobs that others then re-run
+- Redis: the running count in stats and metrics covers only the queue asked for, not all queues
 - Add `Worker::run_graceful`, which this README already described
 
 ### 0.2.2
