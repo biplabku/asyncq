@@ -11,6 +11,25 @@ versioned and released together. There are no git tags in this repository yet,
 so entries below are reconstructed from commit history rather than linked to
 tagged ranges.
 
+## [0.2.3] - 2026-12-27
+
+### Fixed
+- A job that panicked was never retried or dead-lettered. Its heartbeat kept
+  running, so the job stayed "running" for as long as the worker process
+  lived. A panic now counts as a failed attempt and its message is saved in
+  `last_error`.
+- `#[job(timeout_secs = N)]` was accepted but never applied. A job that runs
+  past it is now stopped at its next `.await` and counts as a failed attempt.
+  **Check your `timeout_secs` values before upgrading**: jobs that used to run
+  past them will now fail.
+- A worker claimed its next job before it had a free slot. The waiting job had
+  no heartbeat, so after `stuck_timeout` another worker could run it as well.
+  Workers now take a slot first, and keep recovering stuck jobs while full.
+
+### Added
+- `Worker::run_graceful(shutdown)`: stop claiming, let running jobs finish,
+  then return. The README described it, but it didn't exist.
+
 ## [0.2.2] - 2026-12-02
 
 ### Documentation

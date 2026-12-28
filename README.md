@@ -153,6 +153,9 @@ impl Perform for ProcessPayment {
 
 Backoff is exponential: `30s × 2^attempt`, capped at 1 hour.
 
+A job that panics counts as a failed attempt: it is retried, then moved to the dead-letter queue with the panic
+message. This needs the default `panic = "unwind"`.
+
 ### Job attributes
 
 ```rust
@@ -165,6 +168,9 @@ Backoff is exponential: `30s × 2^attempt`, capped at 1 hour.
 )]
 struct ProcessPayment { amount_cents: u64 }
 ```
+
+A job that passes `timeout_secs` is stopped at its next `.await` and counts as a failed attempt. Code that blocks the
+thread can't be interrupted.
 
 ### Worker options
 
@@ -179,6 +185,9 @@ Worker::new(queue)
     .await;
 ```
 
+Use the same `stuck_timeout` for all workers that share a Redis or Postgres database. Workers recover stuck jobs from
+every queue in it, so one with a much shorter timeout can re-run another's jobs.
+
 ### Graceful shutdown
 
 ```rust
@@ -186,6 +195,9 @@ worker.run_graceful(async {
     tokio::signal::ctrl_c().await.ok();
 }).await;
 ```
+
+The worker stops claiming, waits for its running jobs to finish, and returns. Wrap the call in `tokio::time::timeout`
+to limit the wait.
 
 ### Dead-letter queue
 
@@ -216,6 +228,10 @@ The harness found five bugs in earlier versions, all fixed:
   stale worker that resumed could ack or nack a job someone else had already re-claimed.
 - **0.2.1:** Redis state transitions (claim, reap, ack/nack, delayed promotion) ran as several commands, so a worker
   killed in between could strand a job. Each transition is now a single Lua script.
+
+Three more, found by reading the code rather than by the harness, are fixed in **0.2.3**: a panicking job stayed
+"running" and was never retried, `timeout_secs` was ignored, and a worker with no free slot could hold a job that
+another worker then ran too. The results below are from the versions shown and haven't been rerun on 0.2.3.
 
 Results (full tables, settings and raw data in
 [FINDINGS.md](https://github.com/biplabku/queue-chaos/blob/main/FINDINGS.md)):
@@ -282,7 +298,7 @@ retries/dead-letters on failure. The admin crates read and mutate that same
 
 | Crate | Use case |
 |-------|----------|
-| [`asyncq-redis`](https://crates.io/crates/asyncq-redis) | Production Redis backend — fast, battle-tested |
+| [`asyncq-redis`](https://crates.io/crates/asyncq-redis) | Redis backend (recommended for production) |
 | [`asyncq-postgres`](https://crates.io/crates/asyncq-postgres) | PostgreSQL — no Redis needed, transactional outbox |
 | [`asyncq-axum`](https://crates.io/crates/asyncq-axum) | Axum admin API + live Prometheus metrics |
 | [`asyncq-actix`](https://crates.io/crates/asyncq-actix) | Actix-web admin API + live Prometheus metrics |
@@ -382,6 +398,12 @@ asyncq = { version = "0.2", default-features = false }
 - [ ] **Job chains** — `JobA.then(JobB).then(JobC)`
 
 ## Changelog
+
+### 0.2.3
+- A job that panics is retried or dead-lettered; before, it stayed "running" until the worker process exited
+- `timeout_secs` is enforced; before, it was accepted and ignored
+- Workers claim a job only when they have a free slot, so a busy worker no longer holds jobs that others then re-run
+- Add `Worker::run_graceful`, which this README already described
 
 ### 0.2.2
 - Docs only: fault-injection results in the README

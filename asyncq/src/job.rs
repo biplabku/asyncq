@@ -2,7 +2,10 @@ use chrono::{DateTime, Utc};
 use serde::{de::DeserializeOwned, Serialize};
 use uuid::Uuid;
 
-use crate::{context::JobContext, error::JobResult};
+use crate::{
+    context::JobContext,
+    error::{JobError, JobResult},
+};
 
 /// Unique identifier for a job instance.
 pub type JobId = Uuid;
@@ -86,6 +89,9 @@ pub trait Job: Serialize + DeserializeOwned + Send + Sync + 'static {
     const MAX_RETRIES: u32;
 
     /// Optional per-job timeout in seconds. Override with `#[job(timeout_secs = N)]`.
+    ///
+    /// A job that runs longer is dropped at its next `.await` and counts as a
+    /// failed attempt. Code that blocks the thread can't be interrupted.
     const TIMEOUT_SECS: Option<u64>;
 
     fn kind(&self) -> &'static str {
@@ -133,8 +139,13 @@ pub(crate) fn make_handler<J: Perform>() -> BoxedHandler {
     Box::new(|record: JobRecord, ctx: JobContext| {
         Box::pin(async move {
             let job: J = serde_json::from_slice(&record.payload)
-                .map_err(|e| crate::error::JobError::discard(format!("deserialization failed: {e}")))?;
-            job.perform(ctx).await
+                .map_err(|e| JobError::discard(format!("deserialization failed: {e}")))?;
+            match J::TIMEOUT_SECS {
+                None => job.perform(ctx).await,
+                Some(secs) => tokio::time::timeout(std::time::Duration::from_secs(secs), job.perform(ctx))
+                    .await
+                    .unwrap_or_else(|_| Err(JobError::retry(format!("job timed out after {secs}s")))),
+            }
         })
     })
 }
