@@ -85,6 +85,16 @@ end
 return false
 "#;
 
+/// Count one queue's running jobs. The processing set is shared by all queues.
+/// KEYS[1] processing; ARGV[1] job key prefix, ARGV[2] queue.
+const COUNT_RUNNING_LUA: &str = r#"
+local n = 0
+for _, id in ipairs(redis.call('ZRANGE', KEYS[1], 0, -1)) do
+  if redis.call('HGET', ARGV[1] .. id, 'queue') == ARGV[2] then n = n + 1 end
+end
+return n
+"#;
+
 /// Upper bound on how long `claim` sleeps between polls while waiting for work.
 const CLAIM_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -427,7 +437,12 @@ impl Backend for RedisBackend {
             .map_err(|e| Error::Backend(e.to_string()))?;
         let dead: u64 = conn.zcard(key_dead(queue)).await
             .map_err(|e| Error::Backend(e.to_string()))?;
-        let running: u64 = conn.zcard(KEY_PROCESSING).await
+        let running: u64 = redis::Script::new(COUNT_RUNNING_LUA)
+            .key(KEY_PROCESSING)
+            .arg(JOB_PREFIX)
+            .arg(queue)
+            .invoke_async(&mut conn)
+            .await
             .map_err(|e| Error::Backend(e.to_string()))?;
         // Returns None (nil) if no jobs have been acked yet on this queue
         let completed: u64 = conn

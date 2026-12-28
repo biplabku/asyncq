@@ -2,7 +2,7 @@
 //! Requires Redis running. Each test uses a unique queue name to prevent
 //! parallel-test interference.
 
-use asyncq::{Job, JobContext, JobError, JobResult, JobRecord, Perform, Queue, Worker};
+use asyncq::{Backend, Job, JobContext, JobError, JobResult, JobRecord, Perform, Queue, Worker};
 use asyncq_redis::RedisBackend;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
@@ -346,4 +346,18 @@ async fn redis_completed_counter_not_incremented_on_discard() {
     assert_eq!(stats.dead, 1, "discarded job must be in DLQ");
 
     cleanup(&q).await;
+}
+
+#[tokio::test]
+async fn running_count_is_per_queue() {
+    let b = backend().await;
+    let (busy, idle) = (uq("busy"), uq("idle"));
+    let queue = Queue::new(b.clone());
+    queue.enqueue_record(JobRecord::new("OkJob", &busy, raw_payload(&1), 3)).await.unwrap();
+    let job = b.claim(&[&busy], std::time::Duration::ZERO).await.unwrap().expect("claim");
+    assert_eq!(queue.stats(&busy).await.unwrap().running, 1);
+    assert_eq!(queue.stats(&idle).await.unwrap().running, 0, "counted another queue's job");
+    b.ack(job.id).await.unwrap();
+    assert_eq!(queue.stats(&busy).await.unwrap().running, 0);
+    cleanup(&busy).await;
 }
